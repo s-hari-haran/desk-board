@@ -126,7 +126,7 @@ Yes. Put some pictures in a folder and add `"wallpapers": "C:\\Users\\you\\Pictu
 No. Hide only tucks it away, Alt + F4 doesn't close it, and a tiny keeper process starts the board again within 2 seconds if it ever stops. Any error is written to `error.log` in the folder. To really stop it, run `uninstall.cmd` (or end both `pythonw` entries in Task Manager).
 
 **Multiple monitors?**
-It covers your main screen.
+The board goes on the screen with the most room (counting each screen's scaling), so plugging in a big monitor moves it there, and unplugging moves it back, by itself within a few seconds. To pick a screen yourself, right-click the board: **Show the board on**.
 
 ## How it works (for the curious)
 

@@ -26,6 +26,7 @@ import winsound
 from ctypes import wintypes
 from pathlib import Path
 
+RESTART = 3   # exit code: the keeper starts the board again straight away
 APP = Path(os.environ.get("DESKBOARD_DATA") or Path(__file__).resolve().parent)
 ERROR_LOG = APP / "error.log"
 
@@ -60,6 +61,9 @@ def keeper():
         code = subprocess.call([sys.executable, str(Path(__file__).resolve()), "--child"])
         if code == 0:                                  # closed on purpose (or another board is already open)
             return
+        if code == RESTART:                            # the board asked to be restarted (a screen was plugged in...)
+            time.sleep(0.5)
+            continue
         log_error(f"Desk Board stopped (exit code {code}), starting it again.")
         quick = quick + 1 if time.time() - started < 60 else 0
         if quick >= 5:
@@ -170,6 +174,56 @@ def work_area():
     r = wintypes.RECT()
     user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0)
     return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+class _MONITORINFOEX(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD), ("szDevice", wintypes.WCHAR * 32)]
+
+
+_MONITORPROC = ctypes.WINFUNCTYPE(ctypes.c_int, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.c_void_p, _MONITORPROC, wintypes.LPARAM]
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+
+
+def screens():
+    """Every connected screen: device name, main screen?, work area (without the taskbar) and DPI."""
+    out = []
+
+    def cb(h, hdc, rc, lp):
+        mi = _MONITORINFOEX()
+        mi.cbSize = ctypes.sizeof(mi)
+        user32.GetMonitorInfoW(h, ctypes.byref(mi))
+        dpi = ctypes.c_uint(96)
+        try:
+            ctypes.windll.shcore.GetDpiForMonitor(h, 0, ctypes.byref(dpi), ctypes.byref(ctypes.c_uint()))
+        except Exception:
+            pass
+        w = mi.rcWork
+        out.append({"device": mi.szDevice, "main": bool(mi.dwFlags & 1),
+                    "area": (w.left, w.top, w.right - w.left, w.bottom - w.top), "dpi": dpi.value or 96})
+        return 1
+    try:
+        user32.EnumDisplayMonitors(None, None, _MONITORPROC(cb), 0)
+    except Exception:
+        pass
+    return out
+
+
+def pick_screen(choice=None):
+    """The screen chosen in settings ("screen"), or else the one with the most room (sizes at its own scaling)."""
+    found = screens()
+    if not found:
+        l, t, w, h = work_area()
+        return {"device": "", "main": True, "area": (l, t, w, h), "dpi": user32.GetDpiForSystem() if hasattr(user32, "GetDpiForSystem") else 96}
+    for sc in found:
+        if choice and sc["device"] == choice:
+            return sc
+    return max(found, key=lambda sc: (sc["area"][2] * sc["area"][3] / (sc["dpi"] / 96) ** 2, sc["main"]))
+
+
+def screens_key():
+    return sorted((sc["device"], sc["area"], sc["dpi"]) for sc in screens())
 
 
 # ---------------------------------------------------------------- look
@@ -322,7 +376,11 @@ class DeskBoard:
         self.root = tk.Tk()
         self.root.title("Desk Board")
         self.root.overrideredirect(True)
-        self.left, self.top, self.W, self.H = work_area()
+        # the board goes on the screen with the most room (or the one picked in the right-click menu)
+        self.screen = pick_screen((load_json(SETTINGS, {}) or {}).get("screen"))
+        self.screens_key = screens_key()
+        self.left, self.top, self.W, self.H = self.screen["area"]
+        self.root.tk.call("tk", "scaling", self.screen["dpi"] / 72.0)   # text sized for that screen's scaling
         self.root.geometry(f"{self.W}x{self.H}+{self.left}+{self.top}")
         self.root.configure(bg=DESK)
         self.k = self.root.winfo_fpixels("1i") / 96.0
@@ -492,6 +550,8 @@ class DeskBoard:
         self.ticks = getattr(self, "ticks", 0) + 1
         if self.ticks % 5 == 0:
             self.update_mem_pill()
+        if self.ticks % 3 == 0:
+            self.check_screens()
         self.badge_tick()
         self.root.after(1000, self.every_second)
 
@@ -1860,6 +1920,7 @@ class DeskBoard:
             m.add_command(label="Clear the whole board", foreground="#ff8a73", command=self.clear_all)
             m.add_separator()
             m.add_command(label="Shortcuts and formatting", command=lambda: self.show_help(e.x_root, e.y_root))
+            self.screen_menu(m)
             m.add_command(label="Open the boards folder", command=lambda: os.startfile(BOARDS))
             m.add_command(label="Hide Desk Board (Alt + ` brings it back)", command=self.hide)
         m.tk_popup(e.x_root, e.y_root)
@@ -2411,8 +2472,52 @@ class DeskBoard:
             w.geometry(f"{wd}x{h}+{self.left + self.W - wd - s(24)}+{y}")
             y -= s(10)
 
+    # ------------------------------------------------ screens
+    def check_screens(self):
+        """A screen was plugged in or out, or its resolution/scaling changed: start again on the right one."""
+        if TEST:
+            return
+        key = screens_key()
+        if key == self.screens_key:
+            self.screen_change = 0
+            return
+        self.screen_change = getattr(self, "screen_change", 0) + 1
+        if self.screen_change >= 2:        # wait until it settles (Windows sends a few changes in a row)
+            self.restart()
+
+    def move_to_screen(self, device):
+        if device:
+            self.settings["screen"] = device
+        else:
+            self.settings.pop("screen", None)
+        self.restart()
+
+    def restart(self):
+        self.save()
+        self.exit_code = RESTART
+        self.root.destroy()
+
+    def screen_menu(self, m):
+        found = screens()
+        if len(found) < 2:
+            return
+        sub = tk.Menu(m, tearoff=0, bg=DESK_HI, fg=ON_DESK, activebackground=RULE, activeforeground=ON_DESK, bd=0, font=self.f_ui)
+        chosen = self.settings.get("screen")
+        sub.add_command(label=("\u2713  " if not chosen else "     ") + "The biggest screen (automatic)",
+                        command=lambda: self.move_to_screen(None))
+        sub.add_separator()
+        for i, sc in enumerate(sorted(found, key=lambda sc: not sc["main"])):
+            w, h = sc["area"][2] * 96 // sc["dpi"], sc["area"][3] * 96 // sc["dpi"]
+            name = f"Screen {i + 1}" + ("  (main)" if sc["main"] else "") + f"  \u00b7  {w} \u00d7 {h}"
+            here = sc["device"] == self.screen["device"]
+            sub.add_command(label=("\u2713  " if chosen and here else ("\u2022  " if here else "     ")) + name,
+                            command=lambda d=sc["device"]: self.move_to_screen(d))
+        m.add_cascade(label="Show the board on", menu=sub)
+
     def run(self):
         self.root.mainloop()
+        if getattr(self, "exit_code", 0):
+            sys.exit(self.exit_code)
 
 
 if __name__ == "__main__":
